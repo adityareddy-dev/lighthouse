@@ -331,22 +331,24 @@ class TraceEngineResult {
     // The trace events are copied-on-write, so the original trace remains unmodified.
     const processedTrace = await ProcessedTrace.request(data.trace, context);
     const layoutShiftEvents = new Set(
-      CumulativeLayoutShift.getLayoutShiftEvents(processedTrace).map(e => e.event));
+      CumulativeLayoutShift.getLayoutShiftEvents(processedTrace, data.trace).map(e => e.event));
 
-    // Avoid modifying the input array, copying only if an event is modified.
+    // The trace engine would otherwise count buffered shifts without recent input,
+    // even when they precede the timespan. Keep other events for trace context.
     let traceEvents = data.trace.traceEvents;
-    let copied = false;
+    const {timeOriginEvt} = processedTrace;
+    if (timeOriginEvt.name === 'clock_sync') {
+      traceEvents = traceEvents.filter(e => e.name !== 'LayoutShift' || e.ts >= timeOriginEvt.ts);
+    }
+
     for (let i = 0; i < traceEvents.length; i++) {
       let event = traceEvents[i];
       if (event.name !== 'LayoutShift') continue;
-      if (!event.args.data) continue;
+      if (!event.args?.data) continue;
 
       const isConsidered = layoutShiftEvents.has(event);
       if (event.args.data.had_recent_input && isConsidered) {
-        if (!copied) {
-          traceEvents = [...traceEvents];
-          copied = true;
-        }
+        if (traceEvents === data.trace.traceEvents) traceEvents = [...traceEvents];
         event = JSON.parse(JSON.stringify(event));
         // @ts-expect-error impossible for data to be missing.
         event.args.data.had_recent_input = false;

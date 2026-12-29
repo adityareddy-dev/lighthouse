@@ -7,6 +7,9 @@
 import assert from 'assert/strict';
 
 import {CumulativeLayoutShift} from '../../../computed/metrics/cumulative-layout-shift.js';
+import {ProcessedTrace} from '../../../computed/processed-trace.js';
+import {TraceEngineResult} from '../../../computed/trace-engine-result.js';
+import {TraceProcessor} from '../../../lib/tracehouse/trace-processor.js';
 import {createTestTrace} from '../../create-test-trace.js';
 import {readJson} from '../../test-utils.js';
 
@@ -75,7 +78,7 @@ describe('Metrics: CLS', () => {
 
   describe('constructed traces', () => {
     /**
-     * @param {Array<{score: number, ts: number, had_recent_input?: boolean, is_main_frame?: boolean, weighted_score_delta?: number}>} shiftEventsData
+     * @param {Array<{score: number, ts: number, had_recent_input?: boolean, last_input_timestamp?: number, is_main_frame?: boolean, weighted_score_delta?: number}>} shiftEventsData
      */
     function makeTrace(shiftEventsData) {
       // If there are non-is_main_frame events, create a child frame in trace to add those events to.
@@ -119,6 +122,7 @@ describe('Metrics: CLS', () => {
             data: {
               is_main_frame,
               had_recent_input,
+              last_input_timestamp: data.last_input_timestamp,
               score,
               cumulative_score: is_main_frame ? mainCumulativeScore : childCumulativeScore,
               weighted_score_delta,
@@ -261,6 +265,571 @@ describe('Metrics: CLS', () => {
           newEngineResult: undefined,
           newEngineResultDiffered: false,
         });
+      });
+    });
+
+    describe('timespans', () => {
+      /** @type {LH.TraceEvent} */
+      const marker = {
+        name: 'clock_sync', cat: '__metadata', ph: 'c', ts: 0, dur: 0, pid: 13725, tid: 222,
+        args: {sync_id: TraceProcessor.TIMESPAN_MARKER_ID},
+      };
+      /** @type {LH.TraceEvent} */
+      const viewport = {
+        name: 'viewport', cat: 'loading', ph: 'I', ts: 1_000_000, dur: 0, pid: 1111, tid: 222,
+        args: {data: {frameID: 'ROOT_FRAME'}},
+      };
+      /** @type {LH.TraceEvent} */
+      const resize = {
+        name: 'EventDispatch', cat: 'devtools.timeline', ph: 'X', ts: 100_100,
+        dur: 1, pid: 1111, tid: 222, args: {data: {type: 'resize'}},
+      };
+
+      /**
+       * @param {string} type
+       * @param {number} ts
+       * @param {number} interactionId
+       * @param {string} [frame]
+       * @return {LH.TraceEvent}
+       */
+      function input(type, ts, interactionId, frame = 'ROOT_FRAME') {
+        return {
+          name: 'EventTiming', cat: 'devtools.timeline', ph: 'b', ts, dur: 0, pid: 1111, tid: 222,
+          args: {data: {frame, type, interactionId, timeStamp: 1000 + ts / 1000}},
+        };
+      }
+
+      // The touch started before tracing, so there is no pointerdown or TouchStart.
+      /** @type {LH.TraceEvent} */
+      const release = {
+        name: 'InputLatency::TouchEnd', cat: 'latencyInfo', ph: 'b', ts: 30_000,
+        pid: marker.pid, tid: marker.tid, dur: 0, args: {},
+      };
+      // Perfetto emits separate async and flow IDs. The renderer can
+      // receive the flow from either the dispatch or its acknowledgement.
+      const touchId = '3456779174355438071';
+      const mouseId = '3456779174355438079';
+      /**
+       * @param {number} pid
+       * @param {boolean} viaAck
+       * @return {LH.TraceEvent[]}
+       */
+      function touchFlow(pid, viaAck) {
+        const args = {chrome_latency_info: {trace_id: Number(touchId)}};
+        const flow = {...release, name: 'LatencyInfo.Flow', cat: 'input,benchmark,latencyInfo'};
+        const dispatch = {...flow, args: {chrome_latency_info: {
+          ...args.chrome_latency_info, input_type: 'TOUCH_END_EVENT',
+        }}};
+        return [
+          {...release, args, id: '0x22'},
+          {...release, ph: 'e', id: '0x22', ts: 32_000},
+          {...dispatch, ph: 'X', ts: 31_000},
+          {...dispatch, ph: 'X', ts: 31_500},
+          {...flow, ph: 's', id: 1, ts: 31_000},
+          {...flow, ph: 'f', id: 1, ts: 31_500, pid: viaAck ? marker.pid : pid},
+          {...flow, ph: 's', id: 2, ts: 31_500, pid: viaAck ? marker.pid : pid},
+          {...flow, ph: 'f', id: 2, ts: 33_000, pid: viaAck ? pid : marker.pid},
+          {...flow, ph: 'X', ts: viaAck ? 33_000 : 31_500, pid, dur: 100,
+            args: {chrome_latency_info: {...args.chrome_latency_info,
+              step: 'STEP_HANDLE_INPUT_EVENT_MAIN'}}},
+        ];
+      }
+
+      /**
+       * @param {string} frame
+       * @return {LH.TraceEvent[]}
+       */
+      function scrollEnd(frame) {
+        return [
+          {...resize, name: 'RunTask', ts: 34_000, dur: 1000, args: {}},
+          {...resize, ts: 34_100, args: {data: {type: 'scrollend'}}},
+          layer(frame, 34_200),
+        ];
+      }
+
+      /**
+       * @param {string} frame
+       * @param {number} ts
+       */
+      function layer(frame, ts) {
+        return {...resize, name: 'SetLayerTreeId', ts, args: {data: {frame}}};
+      }
+
+      for (const frame of ['main frame', 'iframe']) {
+        for (const [action, expected] of /** @type {const} */ ([
+          ['released', 0], ['canceled', 0.125], ['still scrolling', 0.125],
+        ])) {
+          it(`handles a ${action} ${frame} scroll that began before recording`, async () => {
+            const trace = makeTrace([
+              {ts: 220_000, score: 0.125, had_recent_input: true,
+                last_input_timestamp: action === 'released' ? 1030 : 920},
+              ...(frame === 'iframe' ?
+                [{ts: 650_000, score: 1, is_main_frame: false, had_recent_input: true}] : []),
+            ]);
+            trace.traceEvents.push(marker);
+            if (action === 'canceled') {
+              trace.traceEvents.push({...release, name: 'InputLatency::TouchCancel'});
+            } else {
+              const owner = frame === 'iframe' ? childFrameId : 'ROOT_FRAME';
+              const events = [...touchFlow(1111, frame === 'iframe'),
+                layer(owner, frame === 'iframe' ? 33_010 : 31_510)];
+              for (const event of events) {
+                if (action === 'still scrolling') event.ts += 435_000;
+                trace.traceEvents.push(event);
+              }
+            }
+            const result = await CumulativeLayoutShift.request(trace, context);
+            expect(result.cumulativeLayoutShift).toEqual(expected);
+            expect(result.cumulativeLayoutShiftMainFrame).toEqual(expected);
+            const {data} = await TraceEngineResult.request({
+              trace, settings: {}, SourceMaps: [], HostDPR: 1,
+            }, context);
+            expect(data.LayoutShifts.sessionMaxScore).toEqual(expected);
+          });
+        }
+      }
+
+      /** @param {LH.TraceEvent[]} events */
+      async function expectShiftKept(events) {
+        const trace = makeTrace([
+          {ts: 220_000, score: 0.125, had_recent_input: true},
+          {ts: 650_000, score: 1, is_main_frame: false, had_recent_input: true},
+        ]);
+        trace.traceEvents.push(marker, ...events);
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.125);
+        expect(result.cumulativeLayoutShiftMainFrame).toEqual(0.125);
+        const {data} = await TraceEngineResult.request({
+          trace, settings: {}, SourceMaps: [], HostDPR: 1,
+        }, context);
+        expect(data.LayoutShifts.sessionMaxScore).toEqual(0.125);
+      }
+
+      for (const timing of [true, false]) {
+        it(`keeps shifts after a same-renderer popup (EventTiming: ${timing})`, async () => {
+          const events = touchFlow(1111, true);
+          if (timing) {
+            events.push(input('pointerup', release.ts, 0, 'POPUP'), layer('ROOT_FRAME', 33_010));
+          }
+          await expectShiftKept([...events, ...scrollEnd(timing ? 'ROOT_FRAME' : 'POPUP')]);
+        });
+      }
+
+      for (const missing of ['release', 'dispatch', 'renderer']) {
+        it(`keeps a shift when the ${missing} has no args`, async () => {
+          const events = JSON.parse(JSON.stringify(touchFlow(1111, false)));
+          if (missing === 'release') delete events[0].args;
+          if (missing === 'dispatch') delete events[2].args;
+          if (missing === 'renderer') {
+            events[0].args.chrome_latency_info.trace_id = 42;
+            delete events[8].args;
+          }
+          await expectShiftKept([...events, layer('ROOT_FRAME', 31_510)]);
+        });
+      }
+
+      it('keeps the opener shift when its instant scroll ends first', async () => {
+        const popup = scrollEnd('POPUP').map(e => ({...e, ts: e.ts + 10_000}));
+        await expectShiftKept([...touchFlow(1111, true), layer('POPUP', 33_010),
+          ...scrollEnd('ROOT_FRAME'), ...popup]);
+      });
+
+      for (const scenario of ['same task', 'other process', 'missing duration']) {
+        it(`does not attribute a scrollend by proximity (${scenario})`, async () => {
+          const trace = makeTrace([{ts: 220_000, score: 0.125, had_recent_input: true}]);
+          trace.traceEvents.push(marker, ...touchFlow(1111, true));
+          const processed = await ProcessedTrace.request(trace, context);
+          const [task, scroll, owner] = scrollEnd('ROOT_FRAME');
+          const events = [task, scroll, owner];
+          if (scenario === 'other process') {
+            owner.pid = 2222;
+            events.splice(1, 0, {...task, pid: 2222, ts: task.ts + 1});
+          }
+          if (scenario === 'missing duration') Reflect.deleteProperty(task, 'dur');
+          processed.mainThreadEvents.push(...events);
+          processed.frameTreeEvents.unshift(owner);
+          expect(CumulativeLayoutShift.getLayoutShiftEvents(processed, trace)).toHaveLength(1);
+        });
+      }
+
+      for (const scenario of ['different pid', 'different tid', 'missing duration', 'at end']) {
+        it(`rejects a layer outside the touch handler (${scenario})`, async () => {
+          const trace = makeTrace([{ts: 220_000, score: 0.125, had_recent_input: true}]);
+          const events = touchFlow(1111, true);
+          if (scenario === 'missing duration') Reflect.deleteProperty(events[8], 'dur');
+          trace.traceEvents.push(marker, ...events);
+          const processed = await ProcessedTrace.request(trace, context);
+          const owner = layer('ROOT_FRAME', scenario === 'at end' ? 33_100 : 33_010);
+          if (scenario === 'different pid') owner.pid++;
+          if (scenario === 'different tid') owner.tid++;
+          processed.mainThreadEvents.push(owner);
+          processed.frameTreeEvents.unshift(owner);
+          expect(CumulativeLayoutShift.getLayoutShiftEvents(processed, trace)).toHaveLength(1);
+        });
+      }
+
+      it('follows a compositor hop in an out-of-order trace', async () => {
+        const trace = makeTrace([{ts: 220_000, score: 0.125, had_recent_input: true}]);
+        const events = touchFlow(1111, true);
+        const handler = events[8];
+        events[7].tid = 333;
+        events.push({...handler, tid: 333, dur: 3, args: {chrome_latency_info: {
+          trace_id: Number(touchId), step: 'STEP_HANDLE_INPUT_EVENT_IMPL',
+        }}},
+          {...events[6], pid: 1111, tid: 333, ts: 33_000, id: 3},
+          {...events[7], tid: 222, ts: 33_100, id: 3});
+        handler.ts = 33_100;
+        trace.traceEvents.push(marker, ...events.reverse(), layer('ROOT_FRAME', 33_110));
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0);
+      });
+
+      it('rejects an overlapping release that began before the marker', async () => {
+        const events = touchFlow(1111, false);
+        events.push({...events[0], id: '0x33', ts: -1}, {...events[1], id: '0x33', ts: 31_700});
+        await expectShiftKept([...events, layer('ROOT_FRAME', 31_510)]);
+      });
+
+      it('keeps a parent shift when a popup releases during an iframe scroll', async () => {
+        await expectShiftKept([
+          input('pointerdown', 18_000, 0, childFrameId),
+          {...release, name: 'InputLatency::TouchStart', ts: 18_000},
+          ...touchFlow(1111, false), layer('POPUP', 31_510),
+          {...release, name: 'InputLatency::TouchCancel', ts: 480_000},
+        ]);
+      });
+
+      it('does not close two earlier releases with one async end', async () => {
+        const events = touchFlow(1111, false);
+        const begin = {...events[0], id: '0x99'};
+        const end = {...events[1], id: '0x99'};
+        await expectShiftKept([...events, layer('ROOT_FRAME', 31_510),
+          {...begin, ts: -10_000}, {...begin, ts: -5000},
+          {...end, ts: -2000}, {...end, ts: 35_000}]);
+      });
+
+      it('bounds dispatch by the earliest async end regardless of trace order', async () => {
+        const events = touchFlow(1111, false);
+        for (const event of events.slice(2)) event.ts += 4000;
+        await expectShiftKept([{...events[1], ts: 39_000}, ...events, layer('ROOT_FRAME', 35_510)]);
+      });
+
+      it('does not depend on trace order for simultaneous cross-thread steps', async () => {
+        const events = touchFlow(1111, false);
+        events[5].ts = events[8].ts = 31_000;
+        await expectShiftKept([...events, layer('ROOT_FRAME', 31_010)]);
+        await expectShiftKept([...events.reverse(), layer('ROOT_FRAME', 31_010)]);
+      });
+
+      it('rejects an arrow shared with a different dispatch', async () => {
+        const events = touchFlow(1111, false);
+        await expectShiftKept([...events, layer('ROOT_FRAME', 31_510),
+          {...events[4], ts: 31_200}, {...events[2], ts: 31_200, args: {chrome_latency_info: {
+            input_type: 'MOUSE_MOVE_EVENT', trace_id: Number(mouseId),
+          }}}]);
+      });
+
+      for (const mismatch of ['incoming type', 'incoming ID', 'handler type']) {
+        it(`rejects a mismatched ${mismatch}`, async () => {
+          const events = touchFlow(1111, false);
+          const event = mismatch === 'handler type' ? events[8] : events[5];
+          event.args = {chrome_latency_info: {
+            ...event.args.chrome_latency_info,
+            ...(mismatch === 'incoming ID' ? {trace_id: 42} : {input_type: 'MOUSE_MOVE_EVENT'}),
+          }};
+          await expectShiftKept([...events, layer('ROOT_FRAME', 31_510)]);
+        });
+      }
+
+      it('rejects an unrelated flow arrow at the same microsecond', async () => {
+        const events = touchFlow(2222, false);
+        events.push({...events[2], args: {chrome_latency_info: {
+          input_type: 'MOUSE_MOVE_EVENT', trace_id: Number(mouseId),
+        }}}, {...events[4], id: 9}, {...events[5], id: 9, pid: 1111},
+        {...events[8], pid: 1111});
+        await expectShiftKept([...events, layer('ROOT_FRAME', 31_510)]);
+      });
+
+      for (const name of ['viewport', 'Layout', 'EventDispatch', 'EventTiming', 'LayoutShift']) {
+        it(`skips ${name} without args`, async () => {
+          const trace = makeTrace([{ts: 220_000, score: 0.125, had_recent_input: true}]);
+          trace.traceEvents.push(marker);
+          const processed = await ProcessedTrace.request(trace, context);
+          const event = {...resize, name};
+          Reflect.deleteProperty(event, 'args');
+          processed.mainThreadEvents = [{...viewport, ts: 100_000}, event];
+          processed.frameTreeEvents.unshift(event);
+          expect(CumulativeLayoutShift.getLayoutShiftEvents(processed, trace)).toHaveLength(1);
+        });
+      }
+
+      for (const id of [null, '', false, 1.5, 'abc', 0, -1, '0', '-1']) {
+        for (const kind of ['latency', 'async', 'flow']) {
+          it(`rejects matching ${kind} IDs of ${JSON.stringify(id)}`, async () => {
+            const events = JSON.parse(JSON.stringify(touchFlow(1111, false)));
+            for (const event of events) {
+              if (kind === 'latency' && event.args.chrome_latency_info) {
+                event.args.chrome_latency_info.trace_id = id;
+              }
+              if (kind === 'async' && event.name === release.name) event.id = id;
+              if (kind === 'flow' && event.id === 1) event.id = id;
+            }
+            await expectShiftKept([...events, layer('ROOT_FRAME', 31_510)]);
+          });
+        }
+      }
+
+      for (const missing of [false, true]) {
+        const reason = missing ? 'missing latency ID' : 'rounded latency ID collision';
+        it(`counts a shift after another window's release (${reason})`, async () => {
+          const trace = makeTrace([{ts: 220_000, score: 0.125, had_recent_input: true}]);
+          const events = touchFlow(2222, true);
+          if (missing) events[0].args = {chrome_latency_info: {}};
+          assert.equal(Number(touchId), Number(mouseId));
+          const mouse = {name: 'LatencyInfo.Flow', cat: 'input,benchmark,latencyInfo',
+            args: {chrome_latency_info: {trace_id: Number(mouseId)}}, dur: 1, tid: marker.tid};
+          trace.traceEvents.push(marker, ...scrollEnd('ROOT_FRAME'), ...events,
+            {...mouse, ph: 's', id: 3, ts: 55_000, pid: marker.pid},
+            {...mouse, ph: 'f', id: 3, ts: 56_000, pid: 1111},
+            {...mouse, ph: 'X', ts: 56_000, pid: 1111});
+          const saved = JSON.parse(JSON.stringify(trace));
+          const result = await CumulativeLayoutShift.request(saved, context);
+          expect(result.cumulativeLayoutShift).toEqual(0.125);
+          expect(result.cumulativeLayoutShiftMainFrame).toEqual(0.125);
+          const {data} = await TraceEngineResult.request({
+            trace: saved, settings: {}, SourceMaps: [], HostDPR: 1,
+          }, context);
+          expect(data.LayoutShifts.sessionMaxScore).toEqual(0.125);
+        });
+      }
+
+      it('keeps a shift when the only evidence is an unattributed release', async () => {
+        const trace = makeTrace([{ts: 220_000, score: 0.125, had_recent_input: true}]);
+        trace.traceEvents.push(marker, release);
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.125);
+      });
+
+      for (const held of [true, false]) {
+        it(`checks last input during a two-contact gesture (held: ${held})`, async () => {
+          const trace = makeTrace([{ts: 220_000, score: 0.125, had_recent_input: true,
+            last_input_timestamp: held ? 950 : 1070}]);
+          const start = {...release, name: 'InputLatency::TouchStart'};
+          trace.traceEvents.push(marker, input('pointerdown', 23_000, 0),
+            input('pointerdown', 24_000, 0), {...start, ts: 23_000}, {...start, ts: 24_000},
+            {...release, ts: held ? 470_000 : 70_000}, {...release, ts: 480_000});
+          const result = await CumulativeLayoutShift.request(trace, context);
+          expect(result.cumulativeLayoutShift).toEqual(held ? 0.125 : 0);
+        });
+      }
+
+      it('counts only the later unflagged shift after successive scrolls', async () => {
+        const trace = makeTrace([
+          {ts: 220_000, score: 0.125, had_recent_input: true},
+          {ts: 360_000, score: 0.125, had_recent_input: true},
+          {ts: 860_000, score: 0.0625},
+        ]);
+        trace.traceEvents.push(marker, ...touchFlow(1111, true), layer('ROOT_FRAME', 33_010),
+          input('pointerdown', 80_000, 0),
+          {...release, name: 'InputLatency::TouchStart', ts: 80_000},
+          {...release, ts: 145_000});
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.0625);
+        const {data} = await TraceEngineResult.request({
+          trace, settings: {}, SourceMaps: [], HostDPR: 1,
+        }, context);
+        expect(data.LayoutShifts.sessionMaxScore).toEqual(0.0625);
+      });
+
+      for (const [pid, expected] of [[1111, 0], [2222, 0.125]]) {
+        it(`checks which renderer received the initial touch release (pid ${pid})`, async () => {
+          const trace = makeTrace([{ts: 220_000, score: 0.125, had_recent_input: true}]);
+          const args = {chrome_latency_info: {trace_id: 42, step: 'STEP_HANDLE_INPUT_EVENT_MAIN'}};
+          trace.traceEvents.push(marker, layer('ROOT_FRAME', 31_001), {...release, args}, {
+            name: 'LatencyInfo.Flow', cat: 'input,benchmark,latencyInfo', ph: 'X',
+            pid, tid: 222, ts: 31_000, dur: 10, args,
+          });
+          const result = await CumulativeLayoutShift.request(trace, context);
+          expect(result.cumulativeLayoutShift).toEqual(expected);
+        });
+      }
+
+      it('ignores a shift buffered before the timespan started', async () => {
+        const trace = makeTrace([{ts: 1_960_263, score: 0.125, had_recent_input: true}]);
+        trace.traceEvents.push(
+          {...marker, ts: 2_000_000},
+          {...viewport, ts: 840_536},
+          {...viewport, ts: 1_960_126}
+        );
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0);
+        expect(result.cumulativeLayoutShiftMainFrame).toEqual(0);
+      });
+
+      it('keeps buffered events out of both the emulation window and diagnostics', async () => {
+        const trace = makeTrace([
+          {ts: 1_950_000, score: 1},
+          {ts: 2_050_000, score: 0.125, had_recent_input: true},
+        ]);
+        trace.traceEvents.push({...marker, ts: 2_000_000}, input('keydown', 1_980_000, 7));
+
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.125);
+        const {data} = await TraceEngineResult.request({
+          trace, settings: {}, SourceMaps: [], HostDPR: 1,
+        }, context);
+        expect(data.LayoutShifts.sessionMaxScore).toEqual(0.125);
+        expect(trace.traceEvents.filter(e => e.name === 'LayoutShift')
+          .map(e => e.args.data?.had_recent_input)).toEqual([false, true]);
+      });
+
+      it('counts an emulation-flagged movement after a lone keyup', async () => {
+        const trace = makeTrace([{ts: 248_000, score: 0.125, had_recent_input: true}]);
+        trace.traceEvents.push(marker, input('keyup', 64_000, 7));
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.125);
+      });
+
+      it('counts a shift after a click generated by releasing Space', async () => {
+        const trace = makeTrace([{ts: 215_000, score: 0.125, had_recent_input: true}]);
+        trace.traceEvents.push(marker, input('keyup', 22_000, 7), input('click', 22_000, 7));
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.125);
+      });
+
+      it('counts a shift after a canceled touch', async () => {
+        const trace = makeTrace([{ts: 215_000, score: 0.125, had_recent_input: true}]);
+        trace.traceEvents.push(marker, input('pointerdown', 28_000, 0),
+          input('pointercancel', 81_000, 0));
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.125);
+      });
+
+      it('counts shifts during a scroll until Chrome records the touch release', async () => {
+        const trace = makeTrace([
+          {ts: 215_000, score: 0.125, had_recent_input: true, last_input_timestamp: 950},
+          {ts: 350_000, score: 1, had_recent_input: true, last_input_timestamp: 1300},
+        ]);
+        trace.traceEvents.push(marker, input('pointerdown', 30_000, 0),
+          input('pointercancel', 54_000, 0));
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.125);
+        const {data} = await TraceEngineResult.request({
+          trace, settings: {}, SourceMaps: [], HostDPR: 1,
+        }, context);
+        expect(data.LayoutShifts.sessionMaxScore).toEqual(0.125);
+      });
+
+      for (const [action, expected] of /** @type {const} */ ([
+        ['TouchEnd', 0], ['TouchCancel', 0.125], ['still scrolling', 0.125],
+      ])) {
+        it(`handles a parent shift after an iframe scroll (${action})`, async () => {
+          const trace = makeTrace([
+            {ts: 232_000, score: 0.125, had_recent_input: true,
+              last_input_timestamp: action === 'TouchEnd' ? 1114 : 950},
+            {ts: 650_000, score: 1, had_recent_input: true, is_main_frame: false},
+          ]);
+          const press = input('pointerdown', 48_000, 0, childFrameId);
+          // The iframe was created later, so even stale parent input looks newer.
+          assert.ok(press.args.data);
+          press.args.data.timeStamp = 148;
+          /** @type {LH.TraceEvent} */
+          const start = {
+            name: 'InputLatency::TouchStart', cat: 'latencyInfo', ph: 'b', ts: 48_000,
+            pid: 13725, tid: 222, dur: 0, args: {},
+          };
+          trace.traceEvents.push(marker, press, input('pointercancel', 103_000, 0, childFrameId),
+            start);
+          if (action === 'TouchCancel') {
+            trace.traceEvents.push({...start, name: 'InputLatency::TouchCancel', ts: 114_000});
+          } else {
+            const offset = (action === 'still scrolling' ? 300_000 : 114_000) - release.ts;
+            for (const event of [...touchFlow(1111, false), layer(childFrameId, 31_510)]) {
+              trace.traceEvents.push({...event, ts: event.ts + offset});
+            }
+          }
+
+          const result = await CumulativeLayoutShift.request(trace, context);
+          expect(result.cumulativeLayoutShift).toEqual(expected);
+          expect(result.cumulativeLayoutShiftMainFrame).toEqual(expected);
+          const {data} = await TraceEngineResult.request({
+            trace, settings: {}, SourceMaps: [], HostDPR: 1,
+          }, context);
+          expect(data.LayoutShifts.sessionMaxScore).toEqual(expected);
+        });
+      }
+
+      it('counts shifts after a scale-only viewport change', async () => {
+        const trace = makeTrace([{ts: 248_000, score: 0.125, had_recent_input: true}]);
+        // A delayed resize from setup can arrive before the visual viewport changes.
+        trace.traceEvents.push(marker, {...resize, ts: 4_000}, {...viewport, ts: 64_000});
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.125);
+      });
+
+      it('distinguishes an iframe resize after zoom from a later window resize', async () => {
+        const trace = makeTrace([
+          {ts: 215_000, score: 0.125, had_recent_input: true},
+          {ts: 350_000, score: 1, had_recent_input: true, is_main_frame: false},
+        ]);
+        trace.traceEvents.push(marker, {...viewport, ts: 27_000}, {
+          name: 'PrePaint', cat: 'devtools.timeline', ph: 'X', ts: 28_000,
+          dur: 1, pid: 1111, tid: 222, args: {data: {frame: 'ROOT_FRAME'}},
+        }, {
+          name: 'Layout', cat: 'devtools.timeline', ph: 'X', ts: 64_000,
+          dur: 1, pid: 1111, tid: 222, args: {beginData: {frame: childFrameId}},
+        }, resize, {...viewport, ts: 300_000}, {
+          name: 'Layout', cat: 'devtools.timeline', ph: 'X', ts: 300_050,
+          dur: 1, pid: 1111, tid: 222, args: {beginData: {frame: 'ROOT_FRAME'}},
+        }, {...resize, ts: 300_100});
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.125);
+      });
+
+      for (const type of ['keydown', 'pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+        it(`respects recent input after ${type} in a timespan`, async () => {
+          const trace = makeTrace([{ts: 248_000, score: 0.125, had_recent_input: true}]);
+          trace.traceEvents.push(marker, input(type, 64_000, type.startsWith('mouse') ? 0 : 7));
+          const result = await CumulativeLayoutShift.request(trace, context);
+          expect(result.cumulativeLayoutShift).toEqual(0);
+        });
+      }
+
+      it('does not extend the emulation window to the first resize', async () => {
+        const trace = makeTrace([
+          {ts: 750_000, score: 1, had_recent_input: true},
+          {ts: 1_100_000, score: 2, had_recent_input: true},
+          {ts: 1_700_000, score: 0.125},
+        ]);
+        trace.traceEvents.push(marker, viewport, {...resize, ts: 1_000_100});
+
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.125);
+        expect(result.cumulativeLayoutShiftMainFrame).toEqual(0.125);
+      });
+
+      it('respects recent input after a resize even in the first 500ms', async () => {
+        const trace = makeTrace([
+          {ts: 50_000, score: 0.125, had_recent_input: true},
+          {ts: 150_000, score: 1, had_recent_input: true},
+        ]);
+        trace.traceEvents.push(marker, {...viewport, ts: 100_000}, resize);
+
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.125);
+      });
+
+      it('ends the emulation window at the first interaction, ignoring hover', async () => {
+        const trace = makeTrace([
+          {ts: 50_000, score: 0.125, had_recent_input: true},
+          {ts: 150_000, score: 1, had_recent_input: true, is_main_frame: false},
+        ]);
+        trace.traceEvents.push(marker, input('pointerover', 20_000, 0),
+          input('keyup', 30_000, 7), input('click', 100_000, 7, childFrameId));
+
+        const result = await CumulativeLayoutShift.request(trace, context);
+        expect(result.cumulativeLayoutShift).toEqual(0.125);
+        expect(result.cumulativeLayoutShiftMainFrame).toEqual(0.125);
       });
     });
 

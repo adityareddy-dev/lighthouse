@@ -889,6 +889,7 @@ export interface TraceEvent {
     fileName?: string;
     snapshot?: string;
     sync_id?: string;
+    chrome_latency_info?: {trace_id?: number | string, input_type?: string, step?: string};
     beginData?: {
       frame?: string;
       startLine?: number;
@@ -940,10 +941,13 @@ export interface TraceEvent {
       score?: number;
       weighted_score_delta?: number;
       had_recent_input?: boolean;
+      last_input_timestamp?: number;
       compositeFailed?: number;
       unsupportedProperties?: string[];
       size?: number;
       /** Responsiveness data. */
+      interactionId?: number;
+      timeStamp?: number;
       interactionType?: 'drag' | 'keyboard' | 'tapOrClick';
       maxDuration?: number;
       type?: string;
@@ -989,9 +993,9 @@ export interface TraceEvent {
   /** Timestamp of the event in microseconds. */
   ts: number;
   dur: number;
-  ph: 'B' | 'b' | 'D' | 'E' | 'e' | 'F' | 'I' | 'M' | 'N' | 'n' | 'O' | 'R' | 'S' | 'T' | 'X';
+  ph: 'B' | 'b' | 'c' | 'D' | 'E' | 'e' | 'F' | 'f' | 'I' | 'M' | 'N' | 'n' | 'O' | 'R' | 'S' | 's' | 'T' | 'X';
   s?: 't';
-  id?: string;
+  id?: string | number;
   id2?: {
     local?: string;
   };
